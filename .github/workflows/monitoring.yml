@@ -1,0 +1,231 @@
+name: BookIt Monitoring - Prometheus and Grafana Cloud
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bookit-monitoring
+  cancel-in-progress: false
+
+jobs:
+  monitoring-run:
+    name: Scrape Metrics and Remote Write to Grafana Cloud
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Render Prometheus runtime configuration securely
+        env:
+          GRAFANA_REMOTE_WRITE_URL: ${{ secrets.GRAFANA_REMOTE_WRITE_URL }}
+          GRAFANA_METRICS_USER: ${{ secrets.GRAFANA_METRICS_USER }}
+          GRAFANA_METRICS_TOKEN: ${{ secrets.GRAFANA_METRICS_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          required = (
+              "GRAFANA_REMOTE_WRITE_URL",
+              "GRAFANA_METRICS_USER",
+              "GRAFANA_METRICS_TOKEN",
+          )
+          missing = [name for name in required if not os.environ.get(name, "").strip()]
+          if missing:
+              raise SystemExit(f"Missing required GitHub secrets: {', '.join(missing)}")
+
+          template = Path("monitoring/prometheus.yml").read_text(encoding="utf-8")
+          rendered = (
+              template.replace(
+                  "__GRAFANA_REMOTE_WRITE_URL__",
+                  json.dumps(os.environ["GRAFANA_REMOTE_WRITE_URL"].strip()),
+              )
+              .replace(
+                  "__GRAFANA_METRICS_USER__",
+                  json.dumps(os.environ["GRAFANA_METRICS_USER"].strip()),
+              )
+              .replace(
+                  "__GRAFANA_METRICS_TOKEN__",
+                  json.dumps(os.environ["GRAFANA_METRICS_TOKEN"].strip()),
+              )
+          )
+
+          runtime_path = Path("monitoring/prometheus.runtime.yml")
+          runtime_path.write_text(rendered, encoding="utf-8")
+          # Readable by prom/prometheus non-root user (UID 65534); deleted in always() cleanup.
+          os.chmod(runtime_path, 0o644)
+          print("Rendered monitoring/prometheus.runtime.yml successfully.")
+          PY
+
+      - name: Validate Compose configuration with monitoring override
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config --quiet
+
+      - name: Start BookIt stack with Prometheus
+        env:
+          REDIS_LOCK_ENABLED: "true"
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d --build --wait --wait-timeout 180
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml ps
+          curl -sf http://127.0.0.1:8080/health >/dev/null
+          curl -sf http://127.0.0.1:9090/-/ready >/dev/null
+
+      - name: Run standard integration tests
+        run: |
+          python test_traffic.py --mode standard
+
+      - name: Generate paced HTTP traffic through Nginx for 120 seconds
+        run: |
+          python - <<'PY'
+          from collections import Counter
+          from datetime import date, timedelta
+          import time
+          import uuid
+          import httpx
+
+          base_url = "http://127.0.0.1:8080"
+          booking_date = (date.today() + timedelta(days=45 + (uuid.uuid4().int % 1500))).isoformat()
+          booked_once = False
+          statuses: Counter[int] = Counter()
+          endpoints: Counter[str] = Counter()
+
+          # Cooldown after standard mode's final burst rate-limit test.
+          time.sleep(2.0)
+
+          deadline = time.monotonic() + 120.0
+          step = 0
+          with httpx.Client(timeout=10.0) as client:
+              while time.monotonic() < deadline:
+                  mod = step % 6
+                  if mod == 0:
+                      resp = client.get(f"{base_url}/health")
+                      endpoints["GET /health"] += 1
+                  elif mod == 1:
+                      resp = client.get(f"{base_url}/cars")
+                      endpoints["GET /cars"] += 1
+                  elif mod in (2, 3):
+                      # Repeated distances trigger cache hits; periodic new distance triggers misses.
+                      dist = "22.5" if mod == 2 else f"{30 + (step // 18)}.25"
+                      resp = client.get(
+                          f"{base_url}/quote",
+                          params={"car_id": (step % 3) + 1, "distance_km": dist},
+                      )
+                      endpoints["GET /quote"] += 1
+                  elif mod == 4 and step % 24 == 4:
+                      # Create one valid booking then deliberately conflict on subsequent cycles.
+                      resp = client.post(
+                          f"{base_url}/book",
+                          json={
+                              "car_id": 1,
+                              "customer_name": f"MonitorLoad-{step}",
+                              "booking_date": booking_date,
+                          },
+                      )
+                      endpoints["POST /book"] += 1
+                      if not booked_once:
+                          assert resp.status_code == 201, f"Expected 201, got {resp.status_code}"
+                          booked_once = True
+                      else:
+                          assert resp.status_code == 409, f"Expected 409, got {resp.status_code}"
+                  else:
+                      resp = client.get(
+                          f"{base_url}/quote",
+                          params={"car_id": 2, "distance_km": "48.75"},
+                      )
+                      endpoints["GET /quote"] += 1
+
+                  statuses[resp.status_code] += 1
+                  assert resp.status_code < 500, f"Server error during traffic: {resp.status_code}"
+                  assert resp.status_code != 429, "Unexpected 429 during paced traffic"
+                  step += 1
+                  time.sleep(0.4)
+
+          print(f"Traffic summary over 120s: statuses={dict(statuses)}, endpoints={dict(endpoints)}")
+          PY
+
+      - name: Verify Prometheus scrape targets, flush queue, and check remote_write errors
+        run: |
+          python - <<'PY'
+          import re
+          import time
+          import httpx
+
+          prom_url = "http://127.0.0.1:9090"
+
+          def parse_metric(text: str, metric_name: str) -> float:
+              pattern = re.compile(rf"^{re.escape(metric_name)}(?:\{{[^}}]*\}})?\s+([0-9eE.+\-]+)$", re.MULTILINE)
+              matches = pattern.findall(text)
+              return sum(float(v) for v in matches)
+
+          with httpx.Client(timeout=10.0) as client:
+              targets_resp = client.get(f"{prom_url}/api/v1/targets")
+              targets_resp.raise_for_status()
+              active_targets = targets_resp.json()["data"]["activeTargets"]
+              target_health = {
+                  t["labels"].get("instance", "unknown"): t.get("health")
+                  for t in active_targets
+              }
+              print(f"Prometheus active targets: {target_health}")
+              for expected in ("api-1:8000", "api-2:8000"):
+                  assert target_health.get(expected) == "up", (
+                      f"Target {expected} is not up: {target_health}"
+                  )
+
+              # Wait for scrape interval + remote_write batch_send_deadline to flush samples.
+              deadline = time.monotonic() + 30.0
+              pending = 1.0
+              sent = 0.0
+              failed = 0.0
+              dropped = 0.0
+              retries = 0.0
+              while time.monotonic() < deadline:
+                  metrics_resp = client.get(f"{prom_url}/metrics")
+                  metrics_resp.raise_for_status()
+                  body = metrics_resp.text
+                  sent = parse_metric(body, "prometheus_remote_storage_samples_total")
+                  failed = parse_metric(body, "prometheus_remote_storage_samples_failed_total")
+                  dropped = parse_metric(body, "prometheus_remote_storage_samples_dropped_total")
+                  retries = parse_metric(body, "prometheus_remote_storage_samples_retries_total")
+                  pending = parse_metric(body, "prometheus_remote_storage_samples_pending")
+                  if sent > 0 and pending == 0:
+                      break
+                  time.sleep(3.0)
+
+              print(
+                  f"Prometheus remote_write flush status: "
+                  f"sent={sent}, failed={failed}, dropped={dropped}, retries={retries}, pending={pending}"
+              )
+              assert sent > 0, "Expected Prometheus remote_write to send samples to Grafana Cloud"
+              assert failed == 0, f"Prometheus remote_write reported failed samples: {failed}"
+              assert dropped == 0, f"Prometheus remote_write reported dropped samples: {dropped}"
+          PY
+
+      - name: Collect safe monitoring logs on failure
+        if: failure()
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml ps -a || true
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml logs --tail=80 --no-color prometheus || true
+
+      - name: Clean up containers and ephemeral Prometheus credentials
+        if: always()
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml down -v --remove-orphans || true
+          rm -f monitoring/prometheus.runtime.yml

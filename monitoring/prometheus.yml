@@ -1,0 +1,26 @@
+# Prometheus configuration template for BookIt.
+# Secrets are injected at runtime into an ephemeral untracked file; never commit credentials here.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+  external_labels:
+    project: bookit
+    environment: ci
+
+scrape_configs:
+  - job_name: bookit-api
+    metrics_path: /metrics
+    scrape_interval: 5s
+    static_configs:
+      - targets:
+          - api-1:8000
+          - api-2:8000
+
+remote_write:
+  - url: __GRAFANA_REMOTE_WRITE_URL__
+    basic_auth:
+      username: __GRAFANA_METRICS_USER__
+      password: __GRAFANA_METRICS_TOKEN__
+    queue_config:
+      max_samples_per_send: 500
+      batch_send_deadline: 5s
